@@ -1,4 +1,5 @@
 mod mcp;
+mod recent;
 
 use std::{
     collections::HashMap,
@@ -129,6 +130,8 @@ struct AppState {
     mcp: Mutex<mcp::Runtime>,
     /// Scratch copy of the workbook for previewing a formula before it is entered
     preview: Mutex<Option<(u64, Model<'static>)>>,
+    /// Recently opened or saved file paths, most recent first
+    recent: Mutex<recent::RecentFiles>,
 }
 
 /// The workbook of one window, held under the lock of all of them.
@@ -498,11 +501,20 @@ fn load_doc(path: &str) -> CmdResult<Doc> {
 }
 
 #[tauri::command]
-fn open_file(path: String, window: Window, state: State<AppState>) -> CmdResult<WorkbookInfo> {
+fn open_file(
+    path: String,
+    window: Window,
+    app: AppHandle,
+    state: State<AppState>,
+) -> CmdResult<WorkbookInfo> {
     let loaded = load_doc(&path)?;
-    let mut doc = state.doc(window.label());
-    *doc = loaded;
-    Ok(info(&doc))
+    let result = {
+        let mut doc = state.doc(window.label());
+        *doc = loaded;
+        info(&doc)
+    };
+    record_recent(&app, &path);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1472,11 +1484,19 @@ fn save_file(
     path: Option<String>,
     sheet: u32,
     window: Window,
+    app: AppHandle,
     state: State<AppState>,
 ) -> CmdResult<WorkbookInfo> {
-    let mut doc = state.doc(window.label());
-    save_doc(&mut doc, path.map(PathBuf::from), sheet)?;
-    Ok(info(&doc))
+    let (result, saved_path) = {
+        let mut doc = state.doc(window.label());
+        let target = path.clone().or_else(|| doc.path.as_ref().map(|p| p.to_string_lossy().to_string()));
+        save_doc(&mut doc, path.map(PathBuf::from), sheet)?;
+        (info(&doc), target)
+    };
+    if let Some(p) = saved_path {
+        record_recent(&app, &p);
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]
@@ -1853,7 +1873,49 @@ fn hold_quit_for_unsaved_changes(app: &AppHandle) -> bool {
     true
 }
 
-fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+fn refresh_menu(app: &AppHandle) {
+    let entries = app.state::<AppState>().recent.lock_recovering().entries().to_vec();
+    if let Ok(menu) = build_menu(app, &entries) {
+        let _ = app.set_menu(menu);
+    }
+}
+
+fn record_recent(app: &AppHandle, path: &str) {
+    {
+        let state = app.state::<AppState>();
+        let mut recent = state.recent.lock_recovering();
+        recent.add(path);
+        recent.save();
+    }
+    refresh_menu(app);
+}
+
+fn remove_recent(app: &AppHandle, path: &str) {
+    let removed = {
+        let state = app.state::<AppState>();
+        let mut recent = state.recent.lock_recovering();
+        let removed = recent.remove(path);
+        if removed {
+            recent.save();
+        }
+        removed
+    };
+    if removed {
+        refresh_menu(app);
+    }
+}
+
+fn clear_recent(app: &AppHandle) {
+    {
+        let state = app.state::<AppState>();
+        let mut recent = state.recent.lock_recovering();
+        recent.clear();
+        recent.save();
+    }
+    refresh_menu(app);
+}
+
+fn build_menu<R: Runtime>(app: &AppHandle<R>, recent_files: &[String]) -> tauri::Result<Menu<R>> {
     let item = |id: &str, text: &str, accel: &str| {
         MenuItemBuilder::with_id(id, text).accelerator(accel).build(app)
     };
@@ -1868,9 +1930,26 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .separator()
         .quit()
         .build()?;
+    let mut recent_menu = SubmenuBuilder::new(app, "Open Recent");
+    if recent_files.is_empty() {
+        recent_menu = recent_menu
+            .item(&MenuItemBuilder::with_id("recent_empty", "No Recent Files").enabled(false).build(app)?)
+            .separator()
+            .item(&MenuItemBuilder::with_id("recent_clear", "Clear Menu").enabled(false).build(app)?);
+    } else {
+        for (i, label) in recent::display_labels(recent_files).into_iter().enumerate() {
+            recent_menu = recent_menu
+                .item(&MenuItemBuilder::with_id(format!("recent:{i}"), label).build(app)?);
+        }
+        recent_menu = recent_menu
+            .separator()
+            .item(&MenuItemBuilder::with_id("recent_clear", "Clear Menu").build(app)?);
+    }
+    let open_recent = recent_menu.build()?;
     let file = SubmenuBuilder::new(app, "File")
         .item(&item("new", "New", "CmdOrCtrl+N")?)
         .item(&item("open", "Open…", "CmdOrCtrl+O")?)
+        .item(&open_recent)
         .separator()
         .item(&item("save", "Save", "CmdOrCtrl+S")?)
         .item(&item("save_as", "Save As…", "CmdOrCtrl+Shift+S")?)
@@ -1924,9 +2003,11 @@ pub fn run() {
             pending_open: Mutex::new(HashMap::new()),
             mcp: Mutex::new(mcp::Runtime::load()),
             preview: Mutex::new(None),
+            recent: Mutex::new(recent::RecentFiles::load()),
         })
         .setup(|app| {
-            app.set_menu(build_menu(app.handle())?)?;
+            let entries = app.state::<AppState>().recent.lock_recovering().entries().to_vec();
+            app.set_menu(build_menu(app.handle(), &entries)?)?;
             mcp::autostart(app.handle());
             Ok(())
         })
@@ -1934,6 +2015,37 @@ pub fn run() {
             let id = event.id().0.as_str();
             if id == "new" {
                 let _ = open_window(app, None);
+                return;
+            }
+            if id == "recent_clear" {
+                clear_recent(app);
+                return;
+            }
+            if let Some(idx) = id.strip_prefix("recent:").and_then(|s| s.parse::<usize>().ok()) {
+                let path = app
+                    .state::<AppState>()
+                    .recent
+                    .lock_recovering()
+                    .entries()
+                    .get(idx)
+                    .cloned();
+                if let Some(path) = path {
+                    if !Path::new(&path).exists() {
+                        remove_recent(app, &path);
+                        let name = Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or(path);
+                        app.dialog()
+                            .message(format!("\"{name}\" could not be found. It may have been moved or deleted."))
+                            .title("File Not Found")
+                            .kind(MessageDialogKind::Warning)
+                            .show(|_| {});
+                        return;
+                    }
+                    record_recent(app, &path);
+                    let _ = route_open(app, path);
+                }
                 return;
             }
             // on macOS the app stays running with every window closed
